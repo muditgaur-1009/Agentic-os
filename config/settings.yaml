@@ -1,0 +1,84 @@
+# Agentic OS Helper Configuration
+# This file contains all configuration settings for the application
+
+# Speech-to-Text Configuration
+stt:
+  default_engine: "whisper"  # Options: whisper, google, azure
+  whisper:
+    model_size: "base"  # Options: tiny, base, small, medium, large
+    language: "en"
+    temperature: 0.0
+  google:
+    language: "en-US"
+    use_google_cloud: false
+    api_key: ""  # Set via environment variable GOOGLE_CLOUD_API_KEY
+  azure:
+    subscription_key: ""  # Set via environment variable AZURE_SPEECH_KEY
+    region: "eastus"
+    language: "en-US"
+
+# Language Model Configuration
+llm:
+  default_provider: "ollama"  # Options: ollama, openai
+  ollama:
+    base_url: "http://localhost:11434"
+    model: "llama2"  # Options: llama2, codellama, mistral, etc.
+    temperature: 0.1
+    max_tokens: 1000
+  openai:
+    api_key: ""  # Set via environment variable OPENAI_API_KEY
+    model: "gpt-3.5-turbo"  # Options: gpt-3.5-turbo, gpt-4, etc.
+    temperature: 0.1
+    max_tokens: 1000
+    base_url: "https://api.openai.com/v1"
+
+# Safety Configuration
+safety:
+  require_confirmation: true
+  min_confidence_threshold: 0.7
+  confirmation_threshold: 0.8
+  command_whitelist: []  # Empty list means no whitelist restriction
+  command_blacklist:
+    - "rm -rf /"
+    - "del /s /q C:\\"
+    - "format C:"
+    - "shutdown /s /t 0"
+    - "taskkill /f /im explorer.exe"
+  dangerous_patterns:
+    - "rm -rf"
+    - "del /s"
+    - "format"
+    - "dd if="
+    - "shutdown"
+    - "reboot"
+    - "kill -9"
+    - "taskkill /f"
+
+# GUI Configuration
+gui:
+  theme: "dark"  # Options: light, dark, system
+  window_size: [1200, 800]
+  console_max_lines: 1000
+  auto_scroll: true
+  word_wrap: true
+  refresh_interval: 1000  # milliseconds
+
+# Logging Configuration
+logging:
+  level: "INFO"  # Options: DEBUG, INFO, WARNING, ERROR
+  console_output: true
+  file_output: true
+  log_directory: "logs"
+  max_file_size: "10MB"
+  backup_count: 5
+  retention_days: 30
+  structured_logging: true
+
+# System Configuration
+system:
+  max_execution_time: 30  # seconds
+  working_directory: ""  # Empty means current directory
+  environment_variables: {}  # Additional environment variables
+  timeout_multiplier: 1.5
+  retry_attempts: 3
+  retry_delay: 1.0  # seconds
