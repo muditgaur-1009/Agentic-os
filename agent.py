@@ -17,7 +17,7 @@ import threading
 import time
 import wave
 from pathlib import Path
-from typing import Dict, List, Optional, Any, Annotated
+from typing import Dict, List, Optional, Any, Annotated, TypedDict
 from dataclasses import dataclass
 from enum import Enum
 
@@ -26,12 +26,12 @@ import pyaudio
 import whisper
 import pyttsx3
 import requests
-from langgraph.graph import StateGraph, END
-from langgraph.prebuilt import ToolExecutor
-from langgraph.types import Command, interrupt
-from langchain.tools import BaseTool
-from langchain.schema import HumanMessage, AIMessage
-from langchain_core.messages import BaseMessage
+
+# LangGraph and LangChain imports (corrected)
+from langgraph.graph import StateGraph, END, START
+from langgraph.checkpoint.memory import MemorySaver
+from langchain_core.tools import BaseTool
+from langchain_core.messages import HumanMessage, AIMessage, BaseMessage
 from langchain_ollama import ChatOllama
 from pydantic import BaseModel, Field
 
@@ -42,25 +42,24 @@ class TaskStatus(Enum):
     EXECUTED = "executed"
     ERROR = "error"
 
-@dataclass
-class AgentState:
+class AgentState(TypedDict):
     """State management for the LangGraph agent"""
     messages: List[BaseMessage]
-    current_task: Optional[str] = None
-    command_to_execute: Optional[str] = None
-    task_status: TaskStatus = TaskStatus.PENDING
-    execution_result: Optional[str] = None
-    user_input: Optional[str] = None
-    needs_approval: bool = False
-    error_message: Optional[str] = None
-    human_feedback: Optional[str] = None
-    interrupt_reason: Optional[str] = None
+    current_task: Optional[str]
+    command_to_execute: Optional[str]
+    task_status: str  # Using string instead of TaskStatus for JSON serialization
+    execution_result: Optional[str]
+    user_input: Optional[str]
+    needs_approval: bool
+    error_message: Optional[str]
+    human_feedback: Optional[str]
+    interrupt_reason: Optional[str]
 
 class CommandExecutionTool(BaseTool):
     """Tool for executing command line operations with safety checks"""
     
-    name = "execute_command"
-    description = "Execute a command line operation safely with user approval"
+    name: str = "execute_command"
+    description: str = "Execute a command line operation safely with user approval"
     
     def __init__(self, agent_os):
         super().__init__()
@@ -122,8 +121,11 @@ class VoiceInterface:
     def speak(self, text: str):
         """Convert text to speech"""
         print(f"🔊 Speaking: {text}")
-        self.tts_engine.say(text)
-        self.tts_engine.runAndWait()
+        try:
+            self.tts_engine.say(text)
+            self.tts_engine.runAndWait()
+        except Exception as e:
+            print(f"TTS Error: {e}")
     
     def listen_for_audio(self, duration: int = 5) -> Optional[str]:
         """Record audio and transcribe with Whisper"""
@@ -181,13 +183,20 @@ class VoiceInterface:
 class OllamaClient:
     """Client for interacting with Ollama"""
     
-    def __init__(self, base_url: str = "http://localhost:11434", model: str = "llama2"):
+    def __init__(self, base_url: str = "http://localhost:11434", model: str = "llama3.2"):
         self.base_url = base_url
         self.model = model
-        self.llm = ChatOllama(model=model, base_url=base_url)
+        try:
+            self.llm = ChatOllama(model=model, base_url=base_url)
+        except Exception as e:
+            print(f"Warning: Could not initialize Ollama client: {e}")
+            self.llm = None
     
     def generate_response(self, prompt: str) -> str:
         """Generate response using Ollama"""
+        if not self.llm:
+            return "Ollama is not available. Please ensure Ollama is running."
+        
         try:
             response = self.llm.invoke(prompt)
             return response.content
@@ -195,19 +204,18 @@ class OllamaClient:
             return f"Ollama error: {str(e)}"
 
 class LangGraphAgent:
-    """LangGraph agent with human approval interrupts"""
+    """LangGraph agent with human approval system"""
     
     def __init__(self, agent_os):
         self.agent_os = agent_os
         self.ollama = agent_os.ollama_client
         self.command_tool = CommandExecutionTool(agent_os)
-        self.tool_executor = ToolExecutor([self.command_tool])
         
         # Build the graph
         self.graph = self._build_graph()
     
     def _build_graph(self) -> StateGraph:
-        """Build the LangGraph state graph with proper interrupts"""
+        """Build the LangGraph state graph"""
         workflow = StateGraph(AgentState)
         
         # Add nodes
@@ -220,7 +228,7 @@ class LangGraphAgent:
         # Set entry point
         workflow.set_entry_point("analyze_request")
         
-        # Add edges
+        # Add edges with proper routing
         workflow.add_conditional_edges(
             "analyze_request",
             self._should_request_approval,
@@ -236,7 +244,7 @@ class LangGraphAgent:
             {
                 "approved": "execute_command",
                 "rejected": "handle_rejection",
-                "pending": "request_approval"
+                "pending": END  # Exit if approval is still pending
             }
         )
         
@@ -244,11 +252,13 @@ class LangGraphAgent:
         workflow.add_edge("provide_response", END)
         workflow.add_edge("handle_rejection", END)
         
-        return workflow.compile()
+        # Add memory checkpointer
+        memory = MemorySaver()
+        return workflow.compile(checkpointer=memory)
     
     def _analyze_request(self, state: AgentState) -> AgentState:
         """Analyze the user request and determine if command execution is needed"""
-        last_message = state.messages[-1].content if state.messages else ""
+        last_message = state["messages"][-1].content if state["messages"] else ""
         
         prompt = f"""
         Analyze this user request: "{last_message}"
@@ -269,97 +279,116 @@ class LangGraphAgent:
         ai_response = self.ollama.generate_response(prompt)
         
         try:
-            parsed_response = json.loads(ai_response)
-            if parsed_response.get("needs_command"):
-                state.command_to_execute = parsed_response.get("command")
-                state.current_task = parsed_response.get("reasoning")
-                state.needs_approval = True
+            # Try to extract JSON from the response
+            start_idx = ai_response.find('{')
+            end_idx = ai_response.rfind('}') + 1
+            
+            if start_idx != -1 and end_idx > start_idx:
+                json_str = ai_response[start_idx:end_idx]
+                parsed_response = json.loads(json_str)
+                
+                if parsed_response.get("needs_command"):
+                    state["command_to_execute"] = parsed_response.get("command")
+                    state["current_task"] = parsed_response.get("reasoning")
+                    state["needs_approval"] = True
+                    state["task_status"] = TaskStatus.PENDING.value
+                else:
+                    state["execution_result"] = parsed_response.get("response")
+                    state["needs_approval"] = False
+                    state["task_status"] = TaskStatus.EXECUTED.value
             else:
-                state.execution_result = parsed_response.get("response")
-                state.needs_approval = False
+                # If no JSON found, treat as direct response
+                state["execution_result"] = ai_response
+                state["needs_approval"] = False
+                state["task_status"] = TaskStatus.EXECUTED.value
+                
         except json.JSONDecodeError:
-            state.execution_result = ai_response
-            state.needs_approval = False
+            state["execution_result"] = ai_response
+            state["needs_approval"] = False
+            state["task_status"] = TaskStatus.EXECUTED.value
         
         return state
     
     def _should_request_approval(self, state: AgentState) -> str:
         """Determine if approval is needed"""
-        return "approve" if state.needs_approval else "direct"
+        return "approve" if state["needs_approval"] else "direct"
     
     def _request_approval(self, state: AgentState) -> AgentState:
-        """Request user approval using LangGraph interrupts"""
+        """Request user approval through voice interface"""
         approval_message = f"""
-        🤖 I want to execute this command:
-        Command: {state.command_to_execute}
-        Purpose: {state.current_task}
+        I want to execute this command:
+        Command: {state['command_to_execute']}
+        Purpose: {state['current_task']}
         
         This requires your approval for security reasons.
         """
         
-        # Set interrupt reason for context
-        state.interrupt_reason = f"Command approval needed: {state.command_to_execute}"
+        print("🤖 " + approval_message)
+        print(f"💻 Command: {state['command_to_execute']}")
+        print(f"🎯 Task: {state['current_task']}")
+        print("\nSpeak 'yes' to approve or 'no' to reject:")
         
-        # Use LangGraph interrupt to pause execution
-        user_response = interrupt({
-            "message": approval_message,
-            "command": state.command_to_execute,
-            "task": state.current_task,
-            "type": "command_approval"
-        })
+        self.agent_os.voice_interface.speak("I need your approval to execute a command.")
         
-        # The interrupt will pause here until user provides input
-        # When resumed, user_response will contain the approval decision
+        # Get voice approval
+        approval_audio = self.agent_os.voice_interface.listen_for_audio(duration=10)
         
-        if user_response:
-            state.human_feedback = str(user_response)
+        if approval_audio:
+            approval_text = approval_audio.lower()
+            state["human_feedback"] = approval_audio
             
-            # Parse approval response
-            approval_text = str(user_response).lower()
             if any(word in approval_text for word in ["yes", "approve", "ok", "execute", "proceed"]):
-                state.task_status = TaskStatus.APPROVED
+                state["task_status"] = TaskStatus.APPROVED.value
                 print("✅ Command approved by user")
+                self.agent_os.voice_interface.speak("Command approved. Executing now.")
             elif any(word in approval_text for word in ["no", "reject", "cancel", "stop", "deny"]):
-                state.task_status = TaskStatus.REJECTED
+                state["task_status"] = TaskStatus.REJECTED.value
                 print("❌ Command rejected by user")
+                self.agent_os.voice_interface.speak("Command rejected.")
             else:
-                # If unclear, ask again
-                state.task_status = TaskStatus.PENDING
-                state.error_message = "Unclear response. Please respond with 'yes' to approve or 'no' to reject."
+                state["task_status"] = TaskStatus.REJECTED.value
+                state["error_message"] = "Unclear response. Treating as rejection for safety."
+                print("⚠️ Unclear response, rejecting for safety")
+                self.agent_os.voice_interface.speak("I didn't understand. Treating as rejection for safety.")
         else:
-            state.task_status = TaskStatus.PENDING
-            state.error_message = "No response received"
+            state["task_status"] = TaskStatus.REJECTED.value
+            state["error_message"] = "No response received"
+            print("❌ No response received, rejecting for safety")
+            self.agent_os.voice_interface.speak("No response received. Command rejected for safety.")
         
         return state
     
     def _check_approval_status(self, state: AgentState) -> str:
         """Check the approval status"""
-        if state.task_status == TaskStatus.APPROVED:
+        status = state["task_status"]
+        if status == TaskStatus.APPROVED.value:
             return "approved"
-        elif state.task_status == TaskStatus.REJECTED:
+        elif status == TaskStatus.REJECTED.value:
             return "rejected"
         else:
             return "pending"
     
     def _execute_command(self, state: AgentState) -> AgentState:
         """Execute the approved command"""
-        if state.command_to_execute:
-            result = self.command_tool._run(state.command_to_execute)
-            state.execution_result = result
-            state.task_status = TaskStatus.EXECUTED
+        if state["command_to_execute"]:
+            print(f"🔧 Executing command: {state['command_to_execute']}")
+            result = self.command_tool.run(state["command_to_execute"])
+            state["execution_result"] = result
+            state["task_status"] = TaskStatus.EXECUTED.value
         
         return state
     
     def _handle_rejection(self, state: AgentState) -> AgentState:
         """Handle command rejection"""
-        state.execution_result = "Command execution was rejected by the user."
+        state["execution_result"] = "Command execution was rejected by the user."
+        state["task_status"] = TaskStatus.REJECTED.value
         return state
     
     def _provide_response(self, state: AgentState) -> AgentState:
         """Provide final response to user"""
-        if state.execution_result:
+        if state["execution_result"]:
             self.agent_os.voice_interface.speak("Task completed. Here's the result.")
-            print(f"📋 Result: {state.execution_result}")
+            print(f"📋 Result: {state['execution_result']}")
         
         return state
 
@@ -426,86 +455,60 @@ class AgentOS:
         self._run_agent_workflow(user_input)
     
     def _run_agent_workflow(self, user_input: str):
-        """Run the LangGraph agent workflow with interrupt handling"""
+        """Run the LangGraph agent workflow"""
         try:
             # Initialize state
-            initial_state = AgentState(
-                messages=[HumanMessage(content=user_input)],
-                user_input=user_input
-            )
+            initial_state: AgentState = {
+                "messages": [HumanMessage(content=user_input)],
+                "current_task": None,
+                "command_to_execute": None,
+                "task_status": TaskStatus.PENDING.value,
+                "execution_result": None,
+                "user_input": user_input,
+                "needs_approval": False,
+                "error_message": None,
+                "human_feedback": None,
+                "interrupt_reason": None
+            }
             
-            # Execute the graph with interrupt handling
-            config = {"recursion_limit": 10}
+            # Execute the graph
+            config = {"configurable": {"thread_id": "main"}}
             
-            # Start the workflow
-            graph_runner = self.agent.graph.stream(initial_state, config=config)
-            
-            for output in graph_runner:
+            # Run the workflow
+            final_state = None
+            for output in self.agent.graph.stream(initial_state, config=config):
                 print(f"🔄 Processing: {list(output.keys())}")
+                final_state = output
                 
-                # Handle interrupts
-                if "interrupt" in output:
-                    interrupt_data = output["interrupt"]
-                    self._handle_interrupt(interrupt_data, graph_runner)
-        
+            print("✅ Workflow completed")
+            
         except Exception as e:
             error_msg = f"Agent workflow error: {str(e)}"
             print(f"❌ {error_msg}")
             self.voice_interface.speak("I encountered an error processing your request.")
-    
-    def _handle_interrupt(self, interrupt_data: dict, graph_runner):
-        """Handle LangGraph interrupts for human approval"""
-        interrupt_type = interrupt_data.get("type", "unknown")
-        
-        if interrupt_type == "command_approval":
-            # Voice interaction for approval
-            self.voice_interface.speak("I need your approval to execute a command.")
-            
-            approval_message = interrupt_data.get("message", "")
-            command = interrupt_data.get("command", "")
-            task = interrupt_data.get("task", "")
-            
-            print(approval_message)
-            print(f"💻 Command: {command}")
-            print(f"🎯 Task: {task}")
-            print("\nSpeak 'yes' to approve or 'no' to reject:")
-            
-            # Get voice approval
-            approval_audio = self.voice_interface.listen_for_audio(duration=10)
-            
-            if approval_audio:
-                approval_text = approval_audio.lower()
-                
-                if any(word in approval_text for word in ["yes", "approve", "ok", "execute", "proceed"]):
-                    self.voice_interface.speak("Command approved. Executing now.")
-                    # Resume with approval
-                    try:
-                        graph_runner.update({"human_feedback": "approved"})
-                    except:
-                        pass
-                elif any(word in approval_text for word in ["no", "reject", "cancel", "stop", "deny"]):
-                    self.voice_interface.speak("Command rejected.")
-                    # Resume with rejection
-                    try:
-                        graph_runner.update({"human_feedback": "rejected"})
-                    except:
-                        pass
-                else:
-                    self.voice_interface.speak("I didn't understand. Treating as rejection for safety.")
-                    try:
-                        graph_runner.update({"human_feedback": "rejected"})
-                    except:
-                        pass
-            else:
-                self.voice_interface.speak("No response received. Command rejected for safety.")
-                try:
-                    graph_runner.update({"human_feedback": "rejected"})
-                except:
-                    pass
 
 def main():
     """Main entry point"""
     try:
+        # Check dependencies
+        required_packages = [
+            "pyaudio", "whisper", "pyttsx3", "requests", 
+            "langgraph", "langchain_ollama", "pydantic"
+        ]
+        
+        missing_packages = []
+        for package in required_packages:
+            try:
+                __import__(package)
+            except ImportError:
+                missing_packages.append(package)
+        
+        if missing_packages:
+            print(f"❌ Missing required packages: {', '.join(missing_packages)}")
+            print("Please install them using:")
+            print(f"pip install {' '.join(missing_packages)}")
+            return
+        
         agent_os = AgentOS()
         agent_os.start()
     except Exception as e:
