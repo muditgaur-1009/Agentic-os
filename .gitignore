@@ -72,3 +72,7 @@ htmlcov/
 dmypy.json
 
 *.sh
+*.db
+*.bin
+*.sqlite3
+
