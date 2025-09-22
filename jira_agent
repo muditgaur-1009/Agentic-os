@@ -1,0 +1,446 @@
+import os
+import json
+from typing import Dict, List, Any, Optional
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+
+import requests
+from langchain_community.llms import Ollama
+from langchain.prompts import ChatPromptTemplate
+from langchain.schema import BaseMessage, HumanMessage, AIMessage
+from langchain.tools import BaseTool
+from langchain.agents import AgentExecutor, create_openai_tools_agent
+from langchain.memory import ConversationBufferMemory
+
+from langgraph.graph import Graph, StateGraph, END
+from langgraph.graph.message import add_messages
+from typing_extensions import TypedDict, Annotated
+
+# JIRA Configuration
+@dataclass
+class JIRAConfig:
+    base_url: str
+    username: str
+    api_token: str
+    project_key: str
+
+# State management for LangGraph
+class AgentState(TypedDict):
+    messages: Annotated[List[BaseMessage], add_messages]
+    jira_data: Dict[str, Any]
+    analysis_results: Dict[str, Any]
+    suggestions: List[str]
+    current_action: str
+
+class JIRAClient:
+    """JIRA API client for interacting with JIRA instance"""
+    
+    def __init__(self, config: JIRAConfig):
+        self.config = config
+        self.session = requests.Session()
+        self.session.auth = (config.username, config.api_token)
+        self.session.headers.update({'Content-Type': 'application/json'})
+    
+    def get_issues(self, jql: str = None, max_results: int = 50) -> List[Dict]:
+        """Fetch issues from JIRA"""
+        if not jql:
+            jql = f"project = {self.config.project_key} ORDER BY updated DESC"
+        
+        url = f"{self.config.base_url}/rest/api/3/search"
+        params = {
+            'jql': jql,
+            'maxResults': max_results,
+            'expand': 'changelog,worklog'
+        }
+        
+        response = self.session.get(url, params=params)
+        response.raise_for_status()
+        return response.json()['issues']
+    
+    def get_sprints(self, board_id: str) -> List[Dict]:
+        """Get sprints for a board"""
+        url = f"{self.config.base_url}/rest/agile/1.0/board/{board_id}/sprint"
+        response = self.session.get(url)
+        response.raise_for_status()
+        return response.json()['values']
+    
+    def get_project_info(self) -> Dict:
+        """Get project information"""
+        url = f"{self.config.base_url}/rest/api/3/project/{self.config.project_key}"
+        response = self.session.get(url)
+        response.raise_for_status()
+        return response.json()
+    
+    def update_issue(self, issue_key: str, fields: Dict) -> Dict:
+        """Update JIRA issue"""
+        url = f"{self.config.base_url}/rest/api/3/issue/{issue_key}"
+        data = {'fields': fields}
+        response = self.session.put(url, json=data)
+        response.raise_for_status()
+        return response.json()
+
+class JIRAAnalyzer:
+    """Analyze JIRA data for insights and suggestions"""
+    
+    def __init__(self, llm):
+        self.llm = llm
+    
+    def analyze_velocity(self, issues: List[Dict]) -> Dict[str, Any]:
+        """Analyze team velocity and sprint performance"""
+        completed_issues = [issue for issue in issues if issue['fields']['status']['name'] == 'Done']
+        
+        # Group by sprint
+        sprint_data = {}
+        for issue in completed_issues:
+            sprint_field = issue['fields'].get('customfield_10020', [])  # Common sprint field
+            if sprint_field:
+                sprint_name = sprint_field[-1]['name']
+                if sprint_name not in sprint_data:
+                    sprint_data[sprint_name] = {'issues': 0, 'story_points': 0}
+                
+                sprint_data[sprint_name]['issues'] += 1
+                story_points = issue['fields'].get('customfield_10016', 0)  # Story points field
+                if story_points:
+                    sprint_data[sprint_name]['story_points'] += story_points
+        
+        return {
+            'sprint_performance': sprint_data,
+            'average_velocity': sum(s['story_points'] for s in sprint_data.values()) / len(sprint_data) if sprint_data else 0
+        }
+    
+    def analyze_issue_patterns(self, issues: List[Dict]) -> Dict[str, Any]:
+        """Analyze patterns in issues for better planning"""
+        issue_types = {}
+        priorities = {}
+        components = {}
+        
+        for issue in issues:
+            # Issue type analysis
+            issue_type = issue['fields']['issuetype']['name']
+            issue_types[issue_type] = issue_types.get(issue_type, 0) + 1
+            
+            # Priority analysis
+            priority = issue['fields']['priority']['name']
+            priorities[priority] = priorities.get(priority, 0) + 1
+            
+            # Component analysis
+            for component in issue['fields'].get('components', []):
+                comp_name = component['name']
+                components[comp_name] = components.get(comp_name, 0) + 1
+        
+        return {
+            'issue_types': issue_types,
+            'priorities': priorities,
+            'components': components
+        }
+    
+    def suggest_story_improvements(self, issue: Dict) -> List[str]:
+        """Generate suggestions for story improvements"""
+        suggestions = []
+        fields = issue['fields']
+        
+        # Check description
+        if not fields.get('description') or len(fields['description']) < 50:
+            suggestions.append("Add more detailed description with acceptance criteria")
+        
+        # Check story points
+        if not fields.get('customfield_10016'):  # Story points
+            suggestions.append("Assign story points for better planning")
+        
+        # Check components
+        if not fields.get('components'):
+            suggestions.append("Add relevant components for better organization")
+        
+        # Check fix version
+        if not fields.get('fixVersions'):
+            suggestions.append("Assign to a fix version/release")
+        
+        return suggestions
+
+class JIRATools:
+    """Tools for JIRA operations"""
+    
+    def __init__(self, jira_client: JIRAClient, analyzer: JIRAAnalyzer):
+        self.jira_client = jira_client
+        self.analyzer = analyzer
+    
+    def get_project_insights_tool(self) -> BaseTool:
+        class ProjectInsightsTool(BaseTool):
+            name = "get_project_insights"
+            description = "Get comprehensive insights about the JIRA project including velocity, patterns, and suggestions"
+            jira_client = self.jira_client
+            analyzer = self.analyzer
+            
+            def _run(self, query: str = "") -> str:
+                try:
+                    # Fetch recent issues
+                    issues = self.jira_client.get_issues(max_results=100)
+                    
+                    # Analyze velocity
+                    velocity_data = self.analyzer.analyze_velocity(issues)
+                    
+                    # Analyze patterns
+                    patterns = self.analyzer.analyze_issue_patterns(issues)
+                    
+                    insights = {
+                        'total_issues': len(issues),
+                        'velocity_analysis': velocity_data,
+                        'issue_patterns': patterns,
+                        'recent_issues_count': len([i for i in issues if 
+                            datetime.fromisoformat(i['fields']['updated'].replace('Z', '+00:00')) > 
+                            datetime.now().replace(tzinfo=None) - timedelta(days=7)])
+                    }
+                    
+                    return json.dumps(insights, indent=2)
+                except Exception as e:
+                    return f"Error getting project insights: {str(e)}"
+        
+        return ProjectInsightsTool()
+    
+    def suggest_story_improvements_tool(self) -> BaseTool:
+        class StoryImprovementTool(BaseTool):
+            name = "suggest_story_improvements"
+            description = "Analyze specific stories and provide improvement suggestions"
+            jira_client = self.jira_client
+            analyzer = self.analyzer
+            
+            def _run(self, issue_key: str) -> str:
+                try:
+                    issues = self.jira_client.get_issues(f"key = {issue_key}")
+                    if not issues:
+                        return f"Issue {issue_key} not found"
+                    
+                    issue = issues[0]
+                    suggestions = self.analyzer.suggest_story_improvements(issue)
+                    
+                    result = {
+                        'issue_key': issue_key,
+                        'current_status': issue['fields']['status']['name'],
+                        'suggestions': suggestions,
+                        'issue_summary': issue['fields']['summary']
+                    }
+                    
+                    return json.dumps(result, indent=2)
+                except Exception as e:
+                    return f"Error analyzing story {issue_key}: {str(e)}"
+        
+        return StoryImprovementTool()
+
+class JIRAAgent:
+    """Main JIRA Agent using LangGraph"""
+    
+    def __init__(self, jira_config: JIRAConfig, ollama_model: str = "llama2"):
+        self.jira_client = JIRAClient(jira_config)
+        self.llm = Ollama(model=ollama_model)
+        self.analyzer = JIRAAnalyzer(self.llm)
+        self.tools = JIRATools(self.jira_client, self.analyzer)
+        
+        # Create the graph
+        self.graph = self._create_graph()
+    
+    def _create_graph(self) -> StateGraph:
+        """Create the LangGraph workflow"""
+        
+        def analyze_request(state: AgentState) -> AgentState:
+            """Analyze the user request and determine action"""
+            last_message = state['messages'][-1].content
+            
+            # Use LLM to determine the type of request
+            prompt = ChatPromptTemplate.from_template("""
+            Analyze this JIRA-related request and determine the primary action needed:
+            Request: {request}
+            
+            Possible actions:
+            - project_insights: Get overall project analysis and insights
+            - story_analysis: Analyze specific stories for improvements  
+            - sprint_planning: Help with sprint planning suggestions
+            - velocity_analysis: Analyze team velocity and performance
+            - general_query: General JIRA questions or help
+            
+            Return only the action name.
+            """)
+            
+            chain = prompt | self.llm
+            action = chain.invoke({"request": last_message}).strip().lower()
+            
+            state['current_action'] = action
+            return state
+        
+        def get_project_insights(state: AgentState) -> AgentState:
+            """Get comprehensive project insights"""
+            insights_tool = self.tools.get_project_insights_tool()
+            insights = insights_tool._run("")
+            
+            # Generate AI analysis
+            prompt = ChatPromptTemplate.from_template("""
+            Based on this JIRA project data, provide comprehensive insights and actionable suggestions:
+            
+            Data: {data}
+            
+            Please analyze:
+            1. Team velocity trends
+            2. Issue distribution patterns  
+            3. Potential bottlenecks
+            4. Recommendations for improvement
+            5. Sprint planning suggestions
+            
+            Provide clear, actionable insights.
+            """)
+            
+            chain = prompt | self.llm
+            analysis = chain.invoke({"data": insights})
+            
+            state['analysis_results'] = json.loads(insights)
+            state['suggestions'].append(analysis)
+            
+            return state
+        
+        def analyze_stories(state: AgentState) -> AgentState:
+            """Analyze stories for improvements"""
+            # Get recent stories that need attention
+            try:
+                issues = self.jira_client.get_issues(
+                    f"project = {self.jira_client.config.project_key} AND status != Done ORDER BY updated DESC",
+                    max_results=10
+                )
+                
+                story_analysis = []
+                for issue in issues[:5]:  # Analyze top 5 issues
+                    suggestions = self.analyzer.suggest_story_improvements(issue)
+                    story_analysis.append({
+                        'key': issue['key'],
+                        'summary': issue['fields']['summary'],
+                        'suggestions': suggestions
+                    })
+                
+                # Generate AI recommendations
+                prompt = ChatPromptTemplate.from_template("""
+                Based on this story analysis, provide strategic recommendations:
+                
+                Stories Analysis: {stories}
+                
+                Provide:
+                1. Common improvement patterns across stories
+                2. Priority recommendations  
+                3. Process improvement suggestions
+                4. Best practices to implement
+                """)
+                
+                chain = prompt | self.llm
+                recommendations = chain.invoke({"stories": json.dumps(story_analysis, indent=2)})
+                
+                state['analysis_results']['stories'] = story_analysis
+                state['suggestions'].append(recommendations)
+                
+            except Exception as e:
+                state['suggestions'].append(f"Error analyzing stories: {str(e)}")
+            
+            return state
+        
+        def generate_response(state: AgentState) -> AgentState:
+            """Generate final response to user"""
+            prompt = ChatPromptTemplate.from_template("""
+            Based on the analysis and suggestions gathered, provide a comprehensive response to the user:
+            
+            Original Request: {request}
+            Action Taken: {action}
+            Analysis Results: {analysis}
+            Suggestions: {suggestions}
+            
+            Provide a helpful, actionable response that addresses the user's needs.
+            """)
+            
+            chain = prompt | self.llm
+            response = chain.invoke({
+                "request": state['messages'][-1].content,
+                "action": state['current_action'],
+                "analysis": json.dumps(state.get('analysis_results', {}), indent=2),
+                "suggestions": "\n".join(state['suggestions'])
+            })
+            
+            state['messages'].append(AIMessage(content=response))
+            return state
+        
+        # Build the graph
+        workflow = StateGraph(AgentState)
+        
+        workflow.add_node("analyze_request", analyze_request)
+        workflow.add_node("project_insights", get_project_insights)
+        workflow.add_node("story_analysis", analyze_stories)
+        workflow.add_node("generate_response", generate_response)
+        
+        workflow.set_entry_point("analyze_request")
+        
+        # Add conditional routing
+        def route_action(state: AgentState) -> str:
+            action = state.get('current_action', 'general_query')
+            if 'insight' in action or 'project' in action:
+                return "project_insights"
+            elif 'story' in action or 'improvement' in action:
+                return "story_analysis"
+            else:
+                return "project_insights"  # Default to insights
+        
+        workflow.add_conditional_edges(
+            "analyze_request",
+            route_action,
+            {
+                "project_insights": "project_insights",
+                "story_analysis": "story_analysis"
+            }
+        )
+        
+        workflow.add_edge("project_insights", "generate_response")
+        workflow.add_edge("story_analysis", "generate_response")
+        workflow.add_edge("generate_response", END)
+        
+        return workflow.compile()
+    
+    def chat(self, message: str) -> str:
+        """Main chat interface"""
+        initial_state = {
+            'messages': [HumanMessage(content=message)],
+            'jira_data': {},
+            'analysis_results': {},
+            'suggestions': [],
+            'current_action': ''
+        }
+        
+        result = self.graph.invoke(initial_state)
+        return result['messages'][-1].content
+
+# Example usage and configuration
+def main():
+    # Configure JIRA connection
+    jira_config = JIRAConfig(
+        base_url="https://your-domain.atlassian.net",
+        username="your-email@example.com", 
+        api_token="your-api-token",
+        project_key="YOUR_PROJECT_KEY"
+    )
+    
+    # Initialize the agent
+    agent = JIRAAgent(jira_config, ollama_model="llama2")
+    
+    # Example interactions
+    print("JIRA Agent initialized! Try these commands:")
+    print("- 'Give me project insights'")
+    print("- 'Analyze our sprint performance'") 
+    print("- 'Suggest improvements for story ABC-123'")
+    print("- 'Help with sprint planning'")
+    
+    while True:
+        user_input = input("\nYou: ")
+        if user_input.lower() in ['exit', 'quit']:
+            break
+        
+        try:
+            response = agent.chat(user_input)
+            print(f"\nAgent: {response}")
+        except Exception as e:
+            print(f"Error: {str(e)}")
+
+if __name__ == "__main__":
+    # Install required packages:
+    # pip install langchain langgraph langchain-community requests ollama
+    main()
